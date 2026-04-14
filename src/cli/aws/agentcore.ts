@@ -5,6 +5,7 @@ import {
   EvaluateCommand,
   type EvaluationReferenceInput,
   InvokeAgentRuntimeCommand,
+  InvokeAgentRuntimeCommandCommand,
   StopRuntimeSessionCommand,
 } from '@aws-sdk/client-bedrock-agentcore';
 import type { HttpRequest } from '@smithy/protocol-http';
@@ -326,9 +327,7 @@ export async function invokeAgentRuntimeStreaming(options: InvokeAgentRuntimeOpt
         buffer += decoded;
         fullResponse += decoded;
 
-        // Process complete lines from the buffer
         const lines = buffer.split('\n');
-        // Keep the last incomplete line in the buffer
         buffer = lines.pop() ?? '';
 
         for (const line of lines) {
@@ -531,6 +530,8 @@ export interface McpInvokeOptions {
   logger?: SSELogger;
   /** Custom headers to forward to the agent runtime */
   headers?: Record<string, string>;
+  /** Bearer token for CUSTOM_JWT auth. When provided, uses raw HTTP with Authorization header instead of SigV4. */
+  bearerToken?: string;
 }
 
 export interface McpToolDef {
@@ -552,8 +553,94 @@ interface McpRpcResult {
   error?: { message?: string; code?: number };
 }
 
+const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const MAX_FETCH_RETRIES = 3;
+const FETCH_RETRY_DELAY_MS = 1000;
+
+/** Retry-aware fetch for transient failures (5xx, 429, network errors). */
+async function fetchWithRetry(url: string, init: RequestInit, logger?: SSELogger): Promise<Response> {
+  for (let attempt = 0; attempt < MAX_FETCH_RETRIES; attempt++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.ok || !TRANSIENT_STATUS_CODES.has(res.status) || attempt === MAX_FETCH_RETRIES - 1) {
+        return res;
+      }
+      logger?.logSSEEvent(`Transient failure (${res.status}), retrying (${attempt + 1}/${MAX_FETCH_RETRIES})...`);
+    } catch (err) {
+      if (attempt === MAX_FETCH_RETRIES - 1) throw err;
+      logger?.logSSEEvent(`Network error, retrying (${attempt + 1}/${MAX_FETCH_RETRIES})...`);
+    }
+    await new Promise(resolve => setTimeout(resolve, FETCH_RETRY_DELAY_MS));
+  }
+  throw new Error('fetchWithRetry: exhausted retries');
+}
+
+/** Build the common headers for MCP bearer-token HTTP requests. */
+function buildMcpBearerHeaders(options: McpInvokeOptions): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${options.bearerToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'Mcp-Protocol-Version': '2025-03-26',
+    'X-Amzn-Bedrock-AgentCore-Runtime-User-Id': options.userId ?? DEFAULT_RUNTIME_USER_ID,
+  };
+  if (options.mcpSessionId) {
+    headers['Mcp-Session-Id'] = options.mcpSessionId;
+  }
+  if (options.headers) {
+    for (const [name, value] of Object.entries(options.headers)) {
+      headers[name] = value;
+    }
+  }
+  return headers;
+}
+
+/** Send an MCP JSON-RPC call using bearer-token auth (raw HTTP, no SigV4). */
+async function mcpRpcCallWithBearer(options: McpInvokeOptions, body: Record<string, unknown>): Promise<McpRpcResult> {
+  const url = buildInvokeUrl(options.region, options.runtimeArn);
+  const headers = buildMcpBearerHeaders(options);
+
+  options.logger?.logSSEEvent(`MCP request: ${JSON.stringify(body)}`);
+
+  const res = await fetchWithRetry(url, { method: 'POST', headers, body: JSON.stringify(body) }, options.logger);
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`MCP call failed (${res.status}): ${errBody || res.statusText}`);
+  }
+
+  const text = await res.text();
+  options.logger?.logSSEEvent(`MCP response: ${text}`);
+
+  const parsed = parseJsonRpcResponse(text);
+
+  return {
+    result: (parsed.result as Record<string, unknown>) ?? {},
+    mcpSessionId: res.headers.get('Mcp-Session-Id') ?? undefined,
+    error: parsed.error as McpRpcResult['error'],
+  };
+}
+
+/** Send an MCP JSON-RPC notification using bearer-token auth (raw HTTP, no SigV4). */
+async function mcpRpcNotifyWithBearer(options: McpInvokeOptions, body: Record<string, unknown>): Promise<void> {
+  const url = buildInvokeUrl(options.region, options.runtimeArn);
+  const headers = buildMcpBearerHeaders(options);
+
+  const res = await fetchWithRetry(url, { method: 'POST', headers, body: JSON.stringify(body) }, options.logger);
+
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    throw new Error(`MCP notification failed (${res.status}): ${errBody || res.statusText}`);
+  }
+}
+
 /** Send a JSON-RPC payload through InvokeAgentRuntime and return the parsed response. */
 async function mcpRpcCall(options: McpInvokeOptions, body: Record<string, unknown>): Promise<McpRpcResult> {
+  // TODO: Consider unified transport refactor (Option B) when a third auth method or A2A CUSTOM_JWT is needed.
+  if (options.bearerToken) {
+    return mcpRpcCallWithBearer(options, body);
+  }
+
   const client = createAgentCoreClient(options.region, options.headers);
 
   options.logger?.logSSEEvent(`MCP request: ${JSON.stringify(body)}`);
@@ -599,6 +686,10 @@ async function mcpRpcCallStrict(options: McpInvokeOptions, body: Record<string, 
 
 /** Send a JSON-RPC notification (no id, no response expected). */
 async function mcpRpcNotify(options: McpInvokeOptions, body: Record<string, unknown>): Promise<void> {
+  if (options.bearerToken) {
+    return mcpRpcNotifyWithBearer(options, body);
+  }
+
   const client = createAgentCoreClient(options.region, options.headers);
 
   const command = new InvokeAgentRuntimeCommand({
@@ -824,8 +915,9 @@ export async function invokeA2ARuntime(options: A2AInvokeOptions, message: strin
 }
 
 /** Wrap a single string value as an AsyncGenerator for StreamingInvokeResult compatibility. */
+// eslint-disable-next-line @typescript-eslint/require-await
 async function* singleValueStream(value: string): AsyncGenerator<string, void, unknown> {
-  yield await Promise.resolve(value);
+  yield value;
 }
 
 /** Extract text content from A2A JSON-RPC response. Supports both kind:'text' and type:'text' part formats. */
@@ -903,4 +995,90 @@ export async function stopRuntimeSession(options: StopRuntimeSessionOptions): Pr
     sessionId: response.runtimeSessionId,
     statusCode: response.statusCode,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Execute Bash: Run shell commands in runtime containers
+// ---------------------------------------------------------------------------
+
+export interface ExecuteBashOptions {
+  region: string;
+  runtimeArn: string;
+  command: string;
+  sessionId?: string;
+  timeout?: number;
+  /** Custom headers to forward to the agent runtime */
+  headers?: Record<string, string>;
+  /** Bearer token for CUSTOM_JWT auth — not yet supported for exec, will throw */
+  bearerToken?: string;
+}
+
+export interface ExecuteBashStreamEvent {
+  type: 'start' | 'stdout' | 'stderr' | 'stop';
+  data?: string;
+  exitCode?: number;
+  status?: string;
+}
+
+export interface ExecuteBashResult {
+  stream: AsyncGenerator<ExecuteBashStreamEvent, void, unknown>;
+  sessionId: string | undefined;
+}
+
+/**
+ * Execute a shell command in a running AgentCore Runtime container.
+ * Returns a streaming result with stdout/stderr events and exit code.
+ */
+export async function executeBashCommand(options: ExecuteBashOptions): Promise<ExecuteBashResult> {
+  if (options.bearerToken) {
+    throw new Error('Bearer token auth for exec is not yet supported. Use SigV4 credentials.');
+  }
+
+  const client = createAgentCoreClient(options.region, options.headers);
+
+  const command = new InvokeAgentRuntimeCommandCommand({
+    agentRuntimeArn: options.runtimeArn,
+    runtimeSessionId: options.sessionId,
+    body: {
+      command: options.command,
+      ...(options.timeout != null ? { timeout: options.timeout } : {}),
+    },
+  });
+
+  const response = await client.send(command);
+  const sessionId = response.runtimeSessionId;
+
+  async function* streamEvents(): AsyncGenerator<ExecuteBashStreamEvent, void, unknown> {
+    if (!response.stream) {
+      throw new Error('No stream in response from AgentCore Runtime');
+    }
+    for await (const event of response.stream) {
+      // SDK types for InvokeAgentRuntimeCommandCommand stream events are not yet published — cast needed until SDK stabilizes
+      const chunk = (event as unknown as Record<string, unknown>).chunk as Record<string, unknown> | undefined;
+      if (!chunk || typeof chunk !== 'object') continue;
+
+      if (chunk.contentStart !== undefined) {
+        yield { type: 'start' };
+      }
+      const delta = chunk.contentDelta as { stdout?: string; stderr?: string } | undefined;
+      if (delta) {
+        if (delta.stdout) {
+          yield { type: 'stdout', data: delta.stdout };
+        }
+        if (delta.stderr) {
+          yield { type: 'stderr', data: delta.stderr };
+        }
+      }
+      const stop = chunk.contentStop as { exitCode?: number; status?: string } | undefined;
+      if (stop) {
+        yield {
+          type: 'stop',
+          exitCode: stop.exitCode,
+          status: stop.status,
+        };
+      }
+    }
+  }
+
+  return { stream: streamEvents(), sessionId };
 }

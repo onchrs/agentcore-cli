@@ -33,6 +33,7 @@ export interface AddAgentOptions extends VpcOptions {
   customClaims?: string;
   clientId?: string;
   clientSecret?: string;
+  requestHeaderAllowlist?: string;
   idleTimeout?: number | string;
   maxLifetime?: number | string;
   json?: boolean;
@@ -109,6 +110,10 @@ export interface AddMemoryOptions {
   name?: string;
   strategies?: string;
   expiry?: number;
+  deliveryType?: string;
+  dataStreamArn?: string;
+  contentLevel?: string;
+  streamDeliveryResources?: string;
   json?: boolean;
 }
 

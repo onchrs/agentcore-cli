@@ -1,5 +1,6 @@
 import { findConfigRoot, readEnvFile } from '../../../lib';
 import type { AgentCoreProjectSpec, ProtocolMode } from '../../../schema';
+import { detectContainerRuntime } from '../../external-requirements';
 import { DevLogger } from '../../logging/dev-logger';
 import {
   type A2AAgentCard,
@@ -22,7 +23,9 @@ import {
   waitForPort,
 } from '../../operations/dev';
 import { getGatewayEnvVars } from '../../operations/dev/gateway-env.js';
+import { getMemoryEnvVars } from '../../operations/dev/memory-env.js';
 import { formatMcpToolList } from '../../operations/dev/utils';
+import { spawn } from 'child_process';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 type ServerStatus = 'starting' | 'running' | 'error' | 'stopped';
@@ -37,6 +40,7 @@ export interface ConversationMessage {
   content: string;
   isError?: boolean;
   isHint?: boolean;
+  isExec?: boolean;
 }
 
 const MAX_LOG_ENTRIES = 50;
@@ -57,6 +61,7 @@ export function useDevServer(options: {
   const [configRoot, setConfigRoot] = useState<string | undefined>(undefined);
   const [envVars, setEnvVars] = useState<Record<string, string>>({});
   const [configLoaded, setConfigLoaded] = useState(false);
+  const [hasUndeployedMemory, setHasUndeployedMemory] = useState(false);
   const [targetPort] = useState(options.port);
   const [actualPort, setActualPort] = useState(targetPort);
   const actualPortRef = useRef(targetPort);
@@ -102,9 +107,17 @@ export function useDevServer(options: {
       if (root) {
         const vars = await readEnvFile(root);
         const gatewayEnvVars = await getGatewayEnvVars();
-        // Gateway env vars go first, .env.local overrides take precedence
-        const mergedEnvVars = { ...gatewayEnvVars, ...vars };
+        const memoryEnvVars = await getMemoryEnvVars();
+        // Deployed-state env vars go first, .env.local overrides take precedence
+        const mergedEnvVars = { ...gatewayEnvVars, ...memoryEnvVars, ...vars };
         setEnvVars(mergedEnvVars);
+
+        // Show warning only when some configured memories aren't deployed yet
+        const configuredMemories = cfg?.memories ?? [];
+        if (configuredMemories.length > 0) {
+          const deployedCount = Object.keys(memoryEnvVars).length;
+          setHasUndeployedMemory(deployedCount < configuredMemories.length);
+        }
       }
 
       setConfigLoaded(true);
@@ -385,6 +398,98 @@ export function useDevServer(options: {
     }
   };
 
+  const runSpawnCommand = async (
+    spawnBinary: string,
+    spawnArgs: string[],
+    spawnOpts: { cwd?: string; env?: NodeJS.ProcessEnv },
+    label: string,
+    prefix: string,
+    command: string,
+    onStart?: () => void
+  ) => {
+    setConversation(prev => [...prev, { role: 'user', content: `${prefix} ${command}`, isExec: true }]);
+    setStreamingResponse(null);
+    setIsStreaming(true);
+    onStart?.();
+
+    let output = '';
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(spawnBinary, spawnArgs, { stdio: 'pipe', ...spawnOpts });
+
+        child.stdout?.on('data', (data: Buffer) => {
+          output += data.toString();
+          setStreamingResponse(output);
+        });
+
+        child.stderr?.on('data', (data: Buffer) => {
+          output += data.toString();
+          setStreamingResponse(output);
+        });
+
+        child.on('error', reject);
+        child.on('close', code => {
+          if (code !== 0 && code !== null) {
+            output += `\n[exit code: ${code}]`;
+            setStreamingResponse(output);
+          }
+          resolve();
+        });
+      });
+
+      setConversation(prev => [...prev, { role: 'assistant', content: output || '(no output)', isExec: true }]);
+      setStreamingResponse(null);
+      loggerRef.current?.log('system', `${label}: ${command}`);
+      loggerRef.current?.log('response', output);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      addLog('error', `${label} failed: ${errMsg}`);
+      setConversation(prev => [...prev, { role: 'assistant', content: `Error: ${errMsg}`, isError: true }]);
+      setStreamingResponse(null);
+    } finally {
+      setIsStreaming(false);
+    }
+  };
+
+  const execCommand = async (command: string, onStart?: () => void) => {
+    await runSpawnCommand(
+      'bash',
+      ['-c', command],
+      { cwd: options.workingDir, env: { ...process.env, ...envVars } },
+      'exec',
+      '!',
+      command,
+      onStart
+    );
+  };
+
+  const execInContainer = async (command: string, onStart?: () => void) => {
+    const containerName = `agentcore-dev-${config?.agentName ?? ''}`.toLowerCase();
+    const detection = await detectContainerRuntime();
+    if (!detection.runtime) {
+      addLog('error', 'No container runtime found (docker, podman, or finch required)');
+      setConversation(prev => [
+        ...prev,
+        {
+          role: 'assistant',
+          content: 'Error: No container runtime found (docker, podman, or finch required)',
+          isError: true,
+        },
+      ]);
+      return;
+    }
+    await runSpawnCommand(
+      detection.runtime.binary,
+      ['exec', containerName, 'bash', '-c', command],
+      {},
+      'container exec',
+      '!!',
+      command,
+      onStart
+    );
+  };
+
   const clearLogs = () => {
     setLogs([]);
     logsRef.current = [];
@@ -426,14 +531,16 @@ export function useDevServer(options: {
     configLoaded,
     actualPort,
     invoke,
+    execCommand,
+    execInContainer,
+    isContainer: config?.buildType === 'Container',
     clearLogs,
     clearConversation,
     restart,
     stop,
     logFilePath: loggerRef.current?.getRelativeLogPath(),
-    hasMemory: (project?.memories?.length ?? 0) > 0,
+    hasUndeployedMemory,
     hasVpc: project?.runtimes.find(a => a.name === config?.agentName)?.networkMode === 'VPC',
-    modelProvider: undefined,
     protocol,
     mcpTools,
     fetchMcpTools,
